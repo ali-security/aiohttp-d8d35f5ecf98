@@ -127,6 +127,7 @@ def _serialize_headers(str status_line, headers):
 
     _init_writer(&writer)
 
+    _safe_header(status_line)
     for key, val in headers.items():
         _safe_header(to_str(key))
         _safe_header(to_str(val))

@@ -140,6 +140,8 @@ class StreamResponse(BaseClass, HeadersMixin):
                 reason = HTTPStatus(self._status).phrase
             except ValueError:
                 reason = ""
+        elif "\r" in str(reason) or "\n" in str(reason):
+            raise ValueError("Reason cannot contain \\r or \\n")
         self._reason = reason
 
     @property

@@ -270,3 +270,18 @@ def test_unicode_text_body_unauthorized() -> None:
     ):
         resp = web.HTTPUnauthorized(body="text")
     assert resp.status == 401
+
+
+def test_multiline_reason() -> None:
+    with pytest.raises(ValueError, match=r"Reason cannot contain"):
+        web.HTTPOk(reason="Bad\r\nInjected-header: foo")
+
+
+def test_reason_with_cr() -> None:
+    with pytest.raises(ValueError, match=r"Reason cannot contain"):
+        web.HTTPOk(reason="OK\rSet-Cookie: evil=1")
+
+
+def test_reason_with_lf() -> None:
+    with pytest.raises(ValueError, match=r"Reason cannot contain"):
+        web.HTTPOk(reason="OK\nSet-Cookie: evil=1")

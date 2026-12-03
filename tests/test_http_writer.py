@@ -328,3 +328,46 @@ def test_serialize_headers_raises_on_null_byte() -> None:
 def test_serialize_headers_raises_on_null_byte_impl(serialize, headers) -> None:
     with pytest.raises(ValueError, match="null byte"):
         serialize("HTTP/1.1 200 OK", CIMultiDict(headers))
+
+
+@pytest.mark.parametrize(
+    "serialize", SERIALIZERS, ids=["py-writer", "c-writer"][: len(SERIALIZERS)]
+)
+@pytest.mark.parametrize(
+    "char",
+    [
+        "\n",
+        "\r",
+        "\x00",
+    ],
+)
+def test_serialize_headers_raises_on_status_line_injection(serialize, char) -> None:
+    """Verify serialize_headers validates the status line, not only the headers."""
+    status_line = f"HTTP/1.1 200 OK{char}Set-Cookie: evil=1"
+    headers = CIMultiDict({hdrs.CONTENT_TYPE: "text/plain"})
+
+    with pytest.raises(
+        ValueError,
+        match="null byte",
+    ):
+        serialize(status_line, headers)
+
+
+@pytest.mark.parametrize(
+    "char",
+    [
+        "\n",
+        "\r",
+        "\x00",
+    ],
+)
+async def test_write_headers_prevents_status_line_injection(
+    char, protocol, transport, loop
+) -> None:
+    """A tainted reason phrase must not be able to split the response."""
+    msg = http.StreamWriter(protocol, loop)
+    status_line = f"HTTP/1.1 200 OK{char}Set-Cookie: evil=1"
+
+    with pytest.raises(ValueError, match="null byte"):
+        await msg.write_headers(status_line, CIMultiDict())
+    assert not transport.write.called
