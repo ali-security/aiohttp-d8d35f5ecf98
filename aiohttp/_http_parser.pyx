@@ -436,9 +436,11 @@ cdef class HttpParser:
         enc = self._content_encoding
         if enc is not None:
             self._content_encoding = None
-            enc = enc.lower()
-            if enc in ('gzip', 'deflate', 'br'):
-                encoding = enc
+            # .lower() can transform non-ascii characters, so check ascii first.
+            if enc.isascii():
+                enc = enc.lower()
+                if enc in ('gzip', 'deflate', 'br'):
+                    encoding = enc
 
         if self._cparser.type == cparser.HTTP_REQUEST:
             msg = _new_request_message(

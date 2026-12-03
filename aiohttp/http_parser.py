@@ -523,7 +523,8 @@ class HttpParser(abc.ABC, Generic[_MsgT]):
 
         # encoding
         enc = headers.get(hdrs.CONTENT_ENCODING)
-        if enc:
+        # .lower() can transform non-ascii characters, so must check ascii first.
+        if enc and enc.isascii():
             enc = enc.lower()
             if enc in ("gzip", "deflate", "br"):
                 encoding = enc
@@ -531,7 +532,8 @@ class HttpParser(abc.ABC, Generic[_MsgT]):
         # chunking
         te = headers.get(hdrs.TRANSFER_ENCODING)
         if te is not None:
-            if "chunked" == te.lower():
+            # .lower() transforms some non-ascii chars, so must check first.
+            if te.isascii() and "chunked" == te.lower():
                 chunked = True
             else:
                 raise BadHttpMessage("Request has invalid `Transfer-Encoding`")
