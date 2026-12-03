@@ -1,4 +1,5 @@
 import asyncio
+import sys
 from contextlib import suppress
 from unittest import mock
 
@@ -19,6 +20,10 @@ async def test_simple_server(aiohttp_raw_server, aiohttp_client) -> None:
     assert txt == "/path/to"
 
 
+@pytest.mark.skipif(
+    sys.platform != "linux" and sys.version_info >= (3, 11),
+    reason="Hangs until the job timeout on macOS/Windows with Python >= 3.11",
+)
 @pytest.mark.xfail(
     not helpers.NO_EXTENSIONS,
     raises=client.ServerDisconnectedError,

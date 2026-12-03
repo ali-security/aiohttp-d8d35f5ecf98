@@ -1,6 +1,7 @@
 import asyncio
 import ipaddress
 import socket
+import sys
 from typing import Any, List
 from unittest.mock import Mock, patch
 
@@ -210,6 +211,10 @@ async def test_threaded_negative_lookup_with_unknown_result() -> None:
 
 
 @pytest.mark.skipif(aiodns is None, reason="aiodns required")
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="aiodns needs a SelectorEventLoop on Windows; the default loop is Proactor",
+)
 async def test_close_for_async_resolver(loop) -> None:
     resolver = AsyncResolver(loop=loop)
     await resolver.close()
@@ -222,6 +227,10 @@ async def test_default_loop_for_threaded_resolver(loop) -> None:
 
 
 @pytest.mark.skipif(aiodns is None, reason="aiodns required")
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="aiodns needs a SelectorEventLoop on Windows; the default loop is Proactor",
+)
 async def test_default_loop_for_async_resolver(loop) -> None:
     asyncio.set_event_loop(loop)
     resolver = AsyncResolver()
