@@ -432,6 +432,8 @@ async def test_unauthorized_folder_access(
 
     with mock.patch("pathlib.Path.__new__") as path_constructor:
         path = MagicMock()
+        # Not an absolute name, so the request reaches the directory listing.
+        path.anchor = ""
         path.joinpath.return_value = path
         path.resolve.return_value = path
         path.iterdir.return_value.__iter__.side_effect = PermissionError()
@@ -508,7 +510,10 @@ async def test_access_special_resource(
         special.is_file.return_value = False
 
         path = MagicMock()
-        path.joinpath.side_effect = lambda p: (special if p == "special" else path)
+        # Not an absolute name, so the request reaches the special resource.
+        path.anchor = ""
+        # The requested name reaches joinpath() as a (mocked) Path.
+        path.joinpath.side_effect = lambda p: (special if p is path else path)
         path.resolve.return_value = path
         special.resolve.return_value = special
 
@@ -520,7 +525,7 @@ async def test_access_special_resource(
 
         # Request the root of the static directory.
         r = await client.get("/special")
-        assert r.status == 403
+        assert r.status == 404
 
 
 async def test_partially_applied_handler(aiohttp_client: AiohttpClient) -> None:
@@ -756,7 +761,116 @@ async def test_static_absolute_url(
     app.router.add_static("/static", here)
     client = await aiohttp_client(app)
     resp = await client.get("/static/" + str(fname))
-    assert resp.status == 403
+    assert resp.status == 404
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Different path formats")
+@pytest.mark.parametrize(
+    ("dots", "sep"),
+    (("..", "/"), ("%2e%2e", "/"), ("..", "%2F"), ("%2E%2E", "%2F")),
+    ids=("plain", "encoded-dots", "encoded-slash", "encoded-dots-and-slash"),
+)
+async def test_static_traversal_below_root_not_served(
+    aiohttp_client: AiohttpClient, tmp_path: pathlib.Path, dots: str, sep: str
+) -> None:
+    # A request that walks below the static root and back into it must not be
+    # served, otherwise the absolute path of the static root can be brute-forced
+    # e.g. /static/../../../../home/user/webapp/static/file.txt
+    static_dir = tmp_path.resolve() / "static"
+    static_dir.mkdir()
+    static_file = static_dir / "file.txt"
+    static_file.write_text("sample text", "ascii")
+
+    app = web.Application()
+    app.router.add_static("/static", static_dir)
+    client = await aiohttp_client(app)
+
+    async with client.get("/static/file.txt") as resp:
+        assert resp.status == 200
+
+    parts = static_file.parts[1:]
+    path = "/static/" + (dots + sep) * (len(parts) - 1) + sep.join(parts)
+    # We need to use a raw socket to test this, as the client will normalize
+    # the path before sending it to the server.
+    reader, writer = await asyncio.open_connection(client.host, client.port)
+    writer.write(f"GET {path} HTTP/1.1\r\n\r\n".encode())
+    response = await reader.readuntil(b"\r\n\r\n")
+    assert b"404 Not Found" in response
+    writer.close()
+
+
+@pytest.mark.parametrize(
+    ("dots", "sep"),
+    (
+        ("..", "/"),
+        ("%2e%2e", "/"),
+        ("..", "%2F"),
+        ("%2E%2E", "%2F"),
+        pytest.param(
+            "..",
+            "%5C",
+            marks=pytest.mark.skipif(
+                sys.platform != "win32", reason="Backslash is a separator on Windows"
+            ),
+        ),
+    ),
+    ids=(
+        "plain",
+        "encoded-dots",
+        "encoded-slash",
+        "encoded-dots-and-slash",
+        "encoded-backslash",
+    ),
+)
+async def test_static_traversal_below_root_and_back_not_served(
+    aiohttp_client: AiohttpClient, tmp_path: pathlib.Path, dots: str, sep: str
+) -> None:
+    # Stepping one level below the static root and back into it must not be
+    # served either, otherwise the name of the static root can be guessed
+    # e.g. /static/../static/file.txt
+    static_dir = tmp_path / "static"
+    static_dir.mkdir()
+    (static_dir / "file.txt").write_text("sample text", "ascii")
+
+    app = web.Application()
+    app.router.add_static("/static", static_dir)
+    client = await aiohttp_client(app)
+
+    async with client.get("/static/file.txt") as resp:
+        assert resp.status == 200
+
+    path = "/static/" + dots + sep + "static" + sep + "file.txt"
+    # We need to use a raw socket to test this, as the client will normalize
+    # the path before sending it to the server.
+    reader, writer = await asyncio.open_connection(client.host, client.port)
+    writer.write(f"GET {path} HTTP/1.1\r\n\r\n".encode())
+    response = await reader.readuntil(b"\r\n\r\n")
+    assert b"404 Not Found" in response
+    writer.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Different path formats")
+@pytest.mark.parametrize("sep", ("/", "%2F"), ids=("plain", "encoded-slash"))
+async def test_static_absolute_url_inside_root_not_served(
+    aiohttp_client: AiohttpClient, tmp_path: pathlib.Path, sep: str
+) -> None:
+    # An absolute name pointing back into the static root must not be served
+    # either, it would equally reveal the absolute path of the static root.
+    static_dir = tmp_path.resolve() / "static"
+    static_dir.mkdir()
+    static_file = static_dir / "file.txt"
+    static_file.write_text("sample text", "ascii")
+
+    app = web.Application()
+    app.router.add_static("/static", static_dir)
+    client = await aiohttp_client(app)
+
+    path = "/static/" + sep + sep.join(static_file.parts[1:])
+    reader, writer = await asyncio.open_connection(client.host, client.port)
+    writer.write(f"GET {path} HTTP/1.1\r\n\r\n".encode())
+    response = await reader.readuntil(b"\r\n\r\n")
+    assert b"404 Not Found" in response
+    writer.close()
 
 
 async def test_for_issue_5250(

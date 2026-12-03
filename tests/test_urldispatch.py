@@ -1,5 +1,6 @@
 import os
 import pathlib
+import platform
 import re
 from collections.abc import Container, Iterable, Mapping, MutableMapping, Sized
 from urllib.parse import unquote
@@ -967,6 +968,53 @@ async def test_405_for_resource_adapter(router) -> None:
     resource = router.add_static("/st", os.path.dirname(aiohttp.__file__))
     ret = await resource.resolve(make_mocked_request("POST", "/st/abc.py"))
     assert (None, {"HEAD", "GET"}) == ret
+
+
+@pytest.mark.skipif(platform.system() == "Windows", reason="Different path formats")
+async def test_static_resource_outside_traversal(router: web.UrlDispatcher) -> None:
+    """Test relative path traversing outside root does not resolve."""
+    static_file = pathlib.Path(aiohttp.__file__)
+    request_path = "/st" + "/.." * (len(static_file.parts) - 2) + str(static_file)
+    assert pathlib.Path(request_path).resolve() == static_file
+
+    resource = router.add_static("/st", static_file.parent)
+    ret = await resource.resolve(make_mocked_request("GET", request_path))
+    # Should not resolve, otherwise filesystem information may be leaked.
+    assert (None, set()) == ret
+
+
+@pytest.mark.skipif(platform.system() == "Windows", reason="Different path formats")
+@pytest.mark.parametrize(
+    ("dots", "sep"),
+    (("%2e%2e", "/"), ("..", "%2F"), ("%2E%2E", "%2F")),
+    ids=("encoded-dots", "encoded-slash", "encoded-dots-and-slash"),
+)
+async def test_static_resource_outside_traversal_encoded(
+    router: web.UrlDispatcher, dots: str, sep: str
+) -> None:
+    """Test percent-encoded path traversing outside root does not resolve."""
+    static_file = pathlib.Path(aiohttp.__file__)
+    parts = static_file.parts[1:]
+    request_path = "/st/" + (dots + sep) * (len(parts) - 1) + sep.join(parts)
+    # The request keeps its raw (still percent-encoded) path, as the HTTP
+    # parser builds it; StaticResource decodes it to the filename to serve.
+    req = make_mocked_request("GET", "/").clone(
+        rel_url=URL(request_path, encoded=True)
+    )
+    assert req.rel_url.raw_path == request_path
+
+    resource = router.add_static("/st", static_file.parent)
+    ret = await resource.resolve(req)
+    # Should not resolve, otherwise filesystem information may be leaked.
+    assert (None, set()) == ret
+
+
+async def test_static_resource_inside_traversal_resolves(router) -> None:
+    resource = router.add_static("/st", os.path.dirname(aiohttp.__file__))
+    ret = await resource.resolve(make_mocked_request("GET", "/st/sub/../abc.py"))
+    assert ret[0] is not None
+    assert {"filename": "sub/../abc.py"} == ret[0]
+    assert {"HEAD", "GET"} == ret[1]
 
 
 async def test_check_allowed_method_for_found_resource(router) -> None:

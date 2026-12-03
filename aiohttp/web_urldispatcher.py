@@ -7,6 +7,7 @@ import html
 import inspect
 import keyword
 import os
+import platform
 import re
 import warnings
 from contextlib import contextmanager
@@ -88,6 +89,7 @@ ROUTE_RE: Final[Pattern[str]] = re.compile(
 )
 PATH_SEP: Final[str] = re.escape("/")
 
+IS_WINDOWS: Final[bool] = platform.system() == "Windows"
 
 _ExpectHandler = Callable[[Request], Awaitable[Optional[StreamResponse]]]
 _Resolve = Tuple[Optional["UrlMappingMatchInfo"], Set[str]]
@@ -650,10 +652,22 @@ class StaticResource(PrefixResource):
         if not path.startswith(self._prefix2) and path != self._prefix:
             return None, set()
 
+        filename = _unquote_path(path[len(self._prefix) + 1 :])
+        # We normalise here to avoid matches that traverse below the static root.
+        # e.g. /static/../../../../home/user/webapp/static/
+        # The decoded filename (what _handle() joins onto the static directory)
+        # is checked, so percent-encoded dots and slashes such as
+        # /static/%2e%2e/ or /static/..%2f cannot slip past the check.
+        norm_path = os.path.normpath(filename)
+        if IS_WINDOWS:
+            norm_path = norm_path.replace("\\", "/")
+        if norm_path == ".." or norm_path.startswith("../"):
+            return None, set()
+
         if method not in allowed_methods:
             return None, allowed_methods
 
-        match_dict = {"filename": _unquote_path(path[len(self._prefix) + 1 :])}
+        match_dict = {"filename": filename}
         return (UrlMappingMatchInfo(match_dict, self._routes[method]), allowed_methods)
 
     def __len__(self) -> int:
@@ -670,7 +684,7 @@ class StaticResource(PrefixResource):
                 # rel_url is an absolute name like
                 # /static/\\machine_name\c$ or /static/D:\path
                 # where the static dir is totally different
-                raise HTTPForbidden()
+                raise HTTPNotFound()
             unresolved_path = self._directory.joinpath(filename)
             if self._follow_symlinks:
                 normalized_path = Path(os.path.normpath(unresolved_path))
@@ -682,7 +696,7 @@ class StaticResource(PrefixResource):
         except (ValueError, FileNotFoundError) as error:
             # relatively safe
             raise HTTPNotFound() from error
-        except HTTPForbidden:
+        except HTTPNotFound:
             raise
         except Exception as error:
             # perm error or other kind!
