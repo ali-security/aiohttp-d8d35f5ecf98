@@ -5,8 +5,18 @@ from unittest import mock
 import pytest
 from multidict import CIMultiDict
 
-from aiohttp import http
+from aiohttp import hdrs, http
+from aiohttp.http_writer import _py_serialize_headers, _serialize_headers
 from aiohttp.test_utils import make_mocked_coro
+
+SERIALIZERS = [_py_serialize_headers]
+
+try:
+    from aiohttp.http_writer import _c_serialize_headers
+
+    SERIALIZERS.append(_c_serialize_headers)
+except ImportError:  # pragma: no cover
+    pass
 
 
 @pytest.fixture
@@ -273,3 +283,48 @@ async def test_write_headers_prevents_injection(protocol, transport, loop) -> No
     wrong_headers = CIMultiDict({"Content-Length": "256\r\nSet-Cookie: abc=123"})
     with pytest.raises(ValueError):
         await msg.write_headers(status_line, wrong_headers)
+
+
+async def test_write_headers_prevents_null_byte_injection(
+    protocol, transport, loop
+) -> None:
+    msg = http.StreamWriter(protocol, loop)
+    status_line = "HTTP/1.1 200 OK"
+    wrong_headers = CIMultiDict({"Set-Cookie\x00Content-Length": "256"})
+    with pytest.raises(ValueError, match="null byte"):
+        await msg.write_headers(status_line, wrong_headers)
+    wrong_headers = CIMultiDict({"Content-Length": "256\x00Set-Cookie: abc=123"})
+    with pytest.raises(ValueError, match="null byte"):
+        await msg.write_headers(status_line, wrong_headers)
+    assert not transport.write.called
+
+
+def test_serialize_headers_raises_on_null_byte() -> None:
+    status_line = "HTTP/1.1 200 OK"
+    headers = CIMultiDict(
+        {
+            hdrs.CONTENT_TYPE: "text/plain\x00",
+        }
+    )
+
+    with pytest.raises(
+        ValueError,
+        match="null byte",
+    ):
+        _serialize_headers(status_line, headers)
+
+
+@pytest.mark.parametrize(
+    "serialize", SERIALIZERS, ids=["py-writer", "c-writer"][: len(SERIALIZERS)]
+)
+@pytest.mark.parametrize(
+    "headers",
+    (
+        {hdrs.CONTENT_TYPE: "text/plain\x00"},
+        {"X-Foo\x00": "bar"},
+    ),
+    ids=["value", "name"],
+)
+def test_serialize_headers_raises_on_null_byte_impl(serialize, headers) -> None:
+    with pytest.raises(ValueError, match="null byte"):
+        serialize("HTTP/1.1 200 OK", CIMultiDict(headers))

@@ -184,10 +184,20 @@ def test_cve_2023_37276(parser: Any) -> None:
         "Foo : bar",  # https://www.rfc-editor.org/rfc/rfc9112.html#section-5.1-2
         "Foo\t: bar",
         "\xffoo: bar",
+        "Foo: abc\x01def",  # CTL bytes forbidden per RFC 9110 §5.5
+        "Foo: abc\x7fdef",  # DEL is also a CTL byte
+        "Foo: abc\x1fdef",
     ),
 )
 def test_bad_headers(parser: Any, hdr: str) -> None:
     text = f"POST / HTTP/1.1\r\n{hdr}\r\n\r\n".encode()
+    with pytest.raises(http_exceptions.BadHttpMessage):
+        parser.feed_data(text)
+
+
+def test_ctl_host_header_bad_characters(parser: HttpRequestParser) -> None:
+    """CTL byte in Host header must be rejected."""
+    text = b"GET /test HTTP/1.1\r\nHost: trusted.example\x01@bad.test\r\n\r\n"
     with pytest.raises(http_exceptions.BadHttpMessage):
         parser.feed_data(text)
 
@@ -878,6 +888,20 @@ def test_headers_parser_max_field_size(line: bytes) -> None:
     assert len(exc_info.value.message) < 200
 
 
+def test_headers_parser_ctl_in_value() -> None:
+    # Strict (default) mode rejects every CTL forbidden by RFC 9110 §5.5,
+    # lax mode only rejects CR, LF and NUL.
+    line = b"Foo: abc\x01def"
+    with pytest.raises(http_exceptions.InvalidHeader):
+        HeadersParser().parse_headers([line, b""])
+    headers, raw_headers = HeadersParser(lax=True).parse_headers([line, b""])
+    assert headers["Foo"] == "abc\x01def"
+    with pytest.raises(http_exceptions.InvalidHeader):
+        HeadersParser(lax=True).parse_headers([b"Foo: abc\x00def", b""])
+    headers, raw_headers = HeadersParser().parse_headers([b"Foo: a\tb\xc3\x9f", b""])
+    assert headers["Foo"] == "a\tb\xdf"
+
+
 def test_max_header_value_size_under_limit(parser: HttpRequestParser) -> None:
     value = b"A" * 8185
     text = b"GET /test HTTP/1.1\r\n" b"data:" + value + b"\r\n\r\n"
@@ -1162,7 +1186,14 @@ def test_http_response_parser_strict_headers(response) -> None:
         response.feed_data(b"HTTP/1.1 200 test\r\nFoo: abc\x01def\r\n\r\n")
 
 
-def test_http_response_parser_bad_crlf(response) -> None:
+def test_http_response_parser_null_byte_in_header_value(
+    response: HttpResponseParser,
+) -> None:
+    with pytest.raises(http_exceptions.InvalidHeader):
+        response.feed_data(b"HTTP/1.1 200 OK\r\nFoo: abc\x00def\r\n\r\n")
+
+
+def test_http_response_parser_bad_crlf(response: HttpResponseParser) -> None:
     """Still a lot of dodgy servers sending bad requests like this."""
     messages, upgrade, tail = response.feed_data(
         b"HTTP/1.0 200 OK\nFoo: abc\nBar: def\n\nBODY\n"

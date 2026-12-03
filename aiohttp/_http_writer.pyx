@@ -112,10 +112,10 @@ cdef str to_str(object s):
 
 
 cdef void _safe_header(str string) except *:
-    if "\r" in string or "\n" in string:
+    if "\r" in string or "\n" in string or "\x00" in string:
         raise ValueError(
-            "Newline or carriage return character detected in HTTP status message or "
-            "header. This is a potential security issue."
+            "Newline, carriage return, or null byte character detected in HTTP status "
+            "message or header. This is a potential security issue."
         )
 
 
