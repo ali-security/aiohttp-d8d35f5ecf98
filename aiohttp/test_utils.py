@@ -631,6 +631,9 @@ def make_mocked_request(
 
     if protocol is sentinel:
         protocol = mock.Mock()
+        protocol.max_field_size = 8190
+        protocol.max_line_length = 8190
+        protocol.max_headers = 128
         protocol.transport = transport
 
     if writer is sentinel:

@@ -4,6 +4,7 @@ import json
 import subprocess
 import sys
 import zlib
+from typing import Optional
 from unittest import mock
 
 import pytest
@@ -18,6 +19,7 @@ from aiohttp.hdrs import (
     CONTENT_TYPE,
 )
 from aiohttp.helpers import parse_mimetype
+from aiohttp.http_exceptions import BadHttpMessage, LineTooLong
 from aiohttp.multipart import MultipartResponseWrapper
 from aiohttp.streams import StreamReader
 from aiohttp.test_utils import make_mocked_coro
@@ -65,7 +67,7 @@ class Stream:
     def at_eof(self):
         return self.content.tell() == len(self.content.getbuffer())
 
-    async def readline(self):
+    async def readline(self, *, max_line_length: Optional[int] = None) -> bytes:
         return self.content.readline()
 
     def unread_data(self, data):
@@ -834,6 +836,89 @@ class TestMultipartReader:
             )
             with pytest.raises(ValueError):
                 await reader.next()
+
+    @staticmethod
+    def _make_limited_reader(
+        part_headers: bytes, **kwargs: int
+    ) -> aiohttp.MultipartReader:
+        stream = StreamReader(
+            mock.Mock(_reading_paused=False), 2**16, loop=asyncio.get_running_loop()
+        )
+        stream.feed_data(b"--:\r\n" + part_headers + b"\r\nbody\r\n--:--\r\n")
+        stream.feed_eof()
+        return aiohttp.MultipartReader(
+            {CONTENT_TYPE: 'multipart/related;boundary=":"'}, stream, **kwargs
+        )
+
+    async def test_read_headers_max_headers(self) -> None:
+        # CVE-2026-34516: the number of headers in a part is bounded.
+        allowed = b"".join(b"X-%d: a\r\n" % i for i in range(4))
+        reader = self._make_limited_reader(allowed, max_headers=4)
+        part = await reader.next()
+        assert isinstance(part, aiohttp.BodyPartReader)
+        assert len(part.headers) == 4
+
+        too_many = b"".join(b"X-%d: a\r\n" % i for i in range(5))
+        reader = self._make_limited_reader(too_many, max_headers=4)
+        with pytest.raises(BadHttpMessage, match="Too many headers received"):
+            await reader.next()
+
+    async def test_read_headers_default_max_headers(self) -> None:
+        allowed = b"".join(b"X-%d: a\r\n" % i for i in range(128))
+        reader = self._make_limited_reader(allowed)
+        part = await reader.next()
+        assert isinstance(part, aiohttp.BodyPartReader)
+        assert len(part.headers) == 128
+
+        many = b"".join(b"X-%d: a\r\n" % i for i in range(129))
+        reader = self._make_limited_reader(many)
+        with pytest.raises(BadHttpMessage, match="Too many headers received"):
+            await reader.next()
+
+    async def test_read_headers_max_field_size(self) -> None:
+        # CVE-2026-34516: a single header line is bounded by max_field_size
+        # instead of the (much larger) stream buffer limit.
+        # The limit covers the whole line including the trailing CRLF.
+        line = b"X-Long: " + b"a" * 90 + b"\r\n"
+        reader = self._make_limited_reader(line, max_field_size=100)
+        part = await reader.next()
+        assert isinstance(part, aiohttp.BodyPartReader)
+        assert part.headers["X-Long"] == "a" * 90
+
+        line = b"X-Long: " + b"a" * 100 + b"\r\n"
+        reader = self._make_limited_reader(line, max_field_size=100)
+        with pytest.raises(LineTooLong, match="Got more than 100 bytes"):
+            await reader.next()
+
+    async def test_read_headers_default_max_field_size(self) -> None:
+        # Without an explicit limit a header line is capped at 8190 bytes,
+        # not at the stream's 2**16 * 2 buffer high-water mark; name and
+        # value are each under the HeadersParser field limit on their own.
+        k = b"t" * 4100
+        reader = self._make_limited_reader(k + b":" + k + b"\r\n")
+        with pytest.raises(LineTooLong, match="Got more than 8190 bytes"):
+            await reader.next()
+
+    async def test_nested_multipart_reader_cls_inherits_limits(self) -> None:
+        class CustomReader(aiohttp.MultipartReader):
+            pass
+
+        stream = StreamReader(
+            mock.Mock(_reading_paused=False), 2**16, loop=asyncio.get_running_loop()
+        )
+        reader = aiohttp.MultipartReader(
+            {CONTENT_TYPE: 'multipart/related;boundary=":"'},
+            stream,
+            max_field_size=100,
+            max_headers=4,
+        )
+        reader.multipart_reader_cls = CustomReader
+        res = reader._get_part_reader(
+            {CONTENT_TYPE: "multipart/related;boundary=--:--"}
+        )
+        assert isinstance(res, CustomReader)
+        assert res._max_field_size == 100
+        assert res._max_headers == 4
 
     async def test_release(self) -> None:
         with Stream(

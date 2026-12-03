@@ -22,6 +22,7 @@ from aiohttp import (
     web,
 )
 from aiohttp.hdrs import CONTENT_LENGTH, CONTENT_TYPE, TRANSFER_ENCODING
+from aiohttp.http_exceptions import BadHttpMessage, LineTooLong
 from aiohttp.pytest_plugin import AiohttpClient
 from aiohttp.test_utils import make_mocked_coro
 from aiohttp.typedefs import Handler
@@ -2150,6 +2151,43 @@ async def test_read_bufsize(aiohttp_client) -> None:
     assert resp.status == 200
     assert await resp.text() == "data (2, 4)"
     await resp.release()
+
+
+async def test_multipart_part_headers_limited_by_server(aiohttp_client) -> None:
+    # CVE-2026-34516: multipart part headers obey the server's header limits.
+    async def handler(request: web.Request) -> web.Response:
+        try:
+            await request.post()
+        except LineTooLong:
+            return web.Response(text="line too long")
+        except BadHttpMessage as exc:
+            return web.Response(text=exc.message)
+        return web.Response(text="ok")
+
+    app = web.Application(handler_args={"max_headers": 10, "max_field_size": 100})
+    app.router.add_post("/", handler)
+    client = await aiohttp_client(app)
+    headers = {CONTENT_TYPE: "multipart/form-data; boundary=b"}
+
+    def body(part_headers: bytes) -> bytes:
+        return (
+            b"--b\r\n"
+            b'Content-Disposition: form-data; name="a"\r\n'
+            + part_headers
+            + b"\r\n1\r\n--b--\r\n"
+        )
+
+    allowed = b"".join(b"X-%d: a\r\n" % i for i in range(9))
+    resp = await client.post("/", data=body(allowed), headers=headers)
+    assert await resp.text() == "ok"
+
+    too_many = b"".join(b"X-%d: a\r\n" % i for i in range(10))
+    resp = await client.post("/", data=body(too_many), headers=headers)
+    assert await resp.text() == "Too many headers received"
+
+    too_long = b"X-Long: " + b"a" * 100 + b"\r\n"
+    resp = await client.post("/", data=body(too_long), headers=headers)
+    assert await resp.text() == "line too long"
 
 
 @pytest.mark.parametrize(
