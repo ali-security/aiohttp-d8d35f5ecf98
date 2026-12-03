@@ -676,7 +676,10 @@ class ClientSession:
 
                         if url.origin() != parsed_url.origin():
                             auth = None
-                            headers.pop(hdrs.AUTHORIZATION, None)
+                            cookies = None
+                            headers.popall(hdrs.AUTHORIZATION, None)
+                            headers.popall(hdrs.COOKIE, None)
+                            headers.popall(hdrs.PROXY_AUTHORIZATION, None)
 
                         url = parsed_url
                         params = {}
