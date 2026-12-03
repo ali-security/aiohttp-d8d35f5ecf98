@@ -1,10 +1,13 @@
 import asyncio
 import io
 import json
+import subprocess
+import sys
 import zlib
 from unittest import mock
 
 import pytest
+from multidict import CIMultiDict, CIMultiDictProxy
 
 import aiohttp
 from aiohttp import payload
@@ -116,6 +119,39 @@ class TestMultipartResponseWrapper:
         assert wrapper.resp.release.called
 
 
+_READ_WITHOUT_ASSERTS_SCRIPT = """\
+import asyncio
+import sys
+from unittest import mock
+
+import aiohttp
+from aiohttp.streams import StreamReader
+
+
+async def main():
+    stream = StreamReader(
+        mock.Mock(_reading_paused=False), 2**16, loop=asyncio.get_running_loop()
+    )
+    stream.feed_data(bytes.fromhex(sys.argv[1]))
+    stream.feed_eof()
+    reader = aiohttp.MultipartReader(
+        {"Content-Type": "multipart/mixed; boundary=b"}, stream
+    )
+    try:
+        async for part in reader:
+            await part.read()
+    except AssertionError as exc:
+        print("AssertionError:", exc)
+    else:
+        print("no error")
+
+
+if not sys.flags.optimize:
+    sys.exit("assert statements must be stripped (python -O)")
+asyncio.run(main())
+"""
+
+
 class TestPartReader:
     async def test_next(self) -> None:
         data = b"Hello, world!%s--:" % newline
@@ -203,6 +239,52 @@ class TestPartReader:
                 for _ in range(4):
                     result += await obj.read_chunk(7)
         assert data == result
+
+    async def test_read_with_content_length_malformed_crlf(self) -> None:
+        # Content-Length is correct but data after content is not \r\n
+        content = b"Hello"
+        h = CIMultiDictProxy(CIMultiDict({"CONTENT-LENGTH": str(len(content))}))
+        # Malformed: "XX" instead of "\r\n" after content
+        with Stream(content + b"XX--:--") as stream:
+            obj = aiohttp.BodyPartReader(BOUNDARY, h, stream)
+            with pytest.raises(AssertionError, match="malformed"):
+                await obj.read()
+
+    @pytest.mark.parametrize(
+        ("body", "expected"),
+        (
+            pytest.param(
+                b"--b\r\n"
+                b"\r\n"
+                b"Hello",  # body ends without the closing boundary
+                "AssertionError: Reading after EOF",
+                id="truncated-body",
+            ),
+            pytest.param(
+                b"--b\r\n"
+                b"Content-Length: 5\r\n"
+                b"\r\n"
+                b"HelloXX\r\n"  # "XX" instead of "\r\n" after the content
+                b"--b--\r\n",
+                "AssertionError: Reader did not read all the data or it is malformed",
+                id="malformed-crlf",
+            ),
+        ),
+    )
+    def test_read_malformed_without_asserts(self, body: bytes, expected: str) -> None:
+        # The reader checks must not be assert statements: they are stripped
+        # under ``python -O`` and a truncated body then loops forever.
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-O", "-c", _READ_WITHOUT_ASSERTS_SCRIPT, body.hex()],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+        except subprocess.TimeoutExpired:
+            pytest.fail("BodyPartReader hung on a malformed body under python -O")
+        assert proc.returncode == 0, proc.stderr
+        assert expected in proc.stdout.splitlines(), proc.stdout
 
     async def test_read_boundary_with_incomplete_chunk(self) -> None:
         with Stream(b"") as stream:

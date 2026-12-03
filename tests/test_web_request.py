@@ -1,6 +1,8 @@
 import asyncio
 import datetime
 import socket
+import subprocess
+import sys
 from collections.abc import MutableMapping
 from typing import Any
 from unittest import mock
@@ -10,6 +12,7 @@ from multidict import CIMultiDict, CIMultiDictProxy, MultiDict
 from yarl import URL
 
 from aiohttp import HttpVersion
+from aiohttp.base_protocol import BaseProtocol
 from aiohttp.http_parser import RawRequestMessage
 from aiohttp.streams import StreamReader
 from aiohttp.test_utils import make_mocked_request
@@ -620,6 +623,102 @@ async def test_multipart_formdata(protocol) -> None:
     )
     result = await req.post()
     assert dict(result) == {"a": "b", "c": "d"}
+
+
+async def test_multipart_formdata_field_missing_name(protocol: BaseProtocol) -> None:
+    # Ensure AssertionError is raised when Content-Disposition has no name
+    payload = StreamReader(protocol, 2**16, loop=asyncio.get_event_loop())
+    payload.feed_data(
+        b"-----------------------------326931944431359\r\n"
+        b"Content-Disposition: form-data\r\n"  # Missing name!
+        b"\r\n"
+        b"value\r\n"
+        b"-----------------------------326931944431359--\r\n"
+    )
+    content_type = (
+        "multipart/form-data; boundary=---------------------------326931944431359"
+    )
+    payload.feed_eof()
+    req = make_mocked_request(
+        "POST", "/", headers={"CONTENT-TYPE": content_type}, payload=payload
+    )
+    with pytest.raises(AssertionError, match="Multipart field missing name"):
+        await req.post()
+
+
+_POST_WITHOUT_ASSERTS_SCRIPT = """\
+import asyncio
+import sys
+from unittest import mock
+
+from aiohttp.streams import StreamReader
+from aiohttp.test_utils import make_mocked_request
+
+
+async def main():
+    payload = StreamReader(
+        mock.Mock(_reading_paused=False), 2**16, loop=asyncio.get_running_loop()
+    )
+    payload.feed_data(bytes.fromhex(sys.argv[1]))
+    payload.feed_eof()
+    req = make_mocked_request(
+        "POST",
+        "/",
+        headers={"CONTENT-TYPE": "multipart/form-data; boundary=b"},
+        payload=payload,
+    )
+    try:
+        await req.post()
+    except AssertionError as exc:
+        print("AssertionError:", exc)
+    else:
+        print("no error")
+
+
+if not sys.flags.optimize:
+    sys.exit("assert statements must be stripped (python -O)")
+asyncio.run(main())
+"""
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    (
+        pytest.param(
+            b"--b\r\n"
+            b'Content-Disposition: form-data; name="a"\r\n'
+            b"\r\n"
+            b"value",  # body ends without the closing boundary
+            "AssertionError: Reading after EOF",
+            id="truncated-body",
+        ),
+        pytest.param(
+            b"--b\r\n"
+            b"Content-Disposition: form-data\r\n"  # Missing name!
+            b"\r\n"
+            b"value\r\n"
+            b"--b--\r\n",
+            "AssertionError: Multipart field missing name.",
+            id="missing-name",
+        ),
+    ),
+)
+def test_multipart_formdata_malformed_without_asserts(
+    body: bytes, expected: str
+) -> None:
+    # The multipart checks must not be assert statements: they are stripped
+    # under ``python -O`` and a truncated body then hangs the event loop.
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-O", "-c", _POST_WITHOUT_ASSERTS_SCRIPT, body.hex()],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+    except subprocess.TimeoutExpired:
+        pytest.fail("Request.post() hung on a malformed body under python -O")
+    assert proc.returncode == 0, proc.stderr
+    assert expected in proc.stdout.splitlines(), proc.stdout
 
 
 async def test_multipart_formdata_file(protocol) -> None:
